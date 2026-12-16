@@ -1,0 +1,126 @@
+# =============================================================================
+# snn-vs-ann-fpga
+# =============================================================================
+
+# ---- OS / editors -----------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# ---- Python (sw/, host/) ----------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Datasets (downloaded by script, never committed)
+data/
+sw/data/
+*.npz
+*.h5
+
+# Model checkpoints (keep exported weights for RTL, see below)
+*.pt
+*.pth
+*.ckpt
+runs/
+wandb/
+lightning_logs/
+
+# ---- Chisel / Scala / sbt (hw/) ---------------------------------------------
+target/
+project/target/
+project/project/
+.bsp/
+.bloop/
+.metals/
+.scala-build/
+metals.sbt
+test_run_dir/
+hw/vivado/
+hw/build/
+*.fir
+*.anno.json
+
+# ---- Simulation -------------------------------------------------------------
+obj_dir/
+*.vcd
+*.fst
+*.fst.hier
+*.wlf
+*.ghw
+*.saif
+transcript
+work/
+xsim.dir/
+.Xil/
+
+# ---- Vivado (fpga/) ---------------------------------------------------------
+*.jou
+*.log
+*.str
+*.backup.*
+*.cache/
+*.hw/
+*.ip_user_files/
+*.runs/
+*.sim/
+*.gen/
+*.srcs/
+*.xpr
+*.dcp
+*.bit
+*.bin
+*.ltx
+*.mcs
+*.prm
+vivado*.zip
+webtalk*
+usage_statistics_webtalk.*
+fpga/build/
+# Keep: TCL scripts (*.tcl) and constraints (*.xdc) are committed
+
+# ---- Results ----------------------------------------------------------------
+# CSVs and plotting scripts are committed; scratch output is not
+results/tmp/
+results/**/*.tmp
+
+# ---- LaTeX (report/) --------------------------------------------------------
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.run.xml
+*.synctex.gz
+*.synctex(busy)
+*.toc
+*.xdv
+*.nav
+*.snm
+*.vrb
+_minted*/
+report/build/
+report/*.pdf
+!report/figures/*.pdf
+
+# ---- Misc -------------------------------------------------------------------
+.env
+*.zip
+*.tar.gz
