@@ -1,0 +1,13 @@
+# Python dependencies for training, quantization and golden models.
+# Install:  pip install -r requirements.txt
+
+torch>=2.2
+torchvision>=0.17
+snntorch>=0.9
+tonic>=1.4
+numpy>=1.26
+matplotlib>=3.8
+tqdm>=4.66
+
+# Test
+pytest>=8.0
