@@ -4,6 +4,7 @@ Measuring SNN on an FPGA compared to conventional ANN.
 
 <details>
 <summary>Show the file tree</summary>
+
 ```
 snn-vs-ann-fpga/
 ├── README.md              # overview, how to build/run, results summary
@@ -24,4 +25,5 @@ snn-vs-ann-fpga/
 ├── report/                # LaTeX report
 └── .github/workflows/     # CI: Python tests + sbt test
 ```
+
 </details>
