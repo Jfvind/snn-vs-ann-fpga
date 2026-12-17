@@ -1,0 +1,25 @@
+{
+  "common": {
+    "layers": [784, 128, 10],
+    "input_size": 28,
+    "weight_bits": 8,
+    "activation_bits": 8,
+    "bias": false,
+    "num_pe": 1
+  },
+  "ann": {
+    "requant_m_bits": 16
+  },
+  "snn": {
+    "timesteps": 25,
+    "leak_shift": 3,
+    "reset": "subtract",
+    "encoding": "rate_lfsr",
+    "lfsr_seed": 44257
+  },
+  "export": {
+    "_comment": "Written by the export script. Do not edit by hand.",
+    "ann": { "weight_scale": [], "requant_m": [], "requant_s": [] },
+    "snn": { "weight_scale": [], "threshold": [] }
+  }
+}

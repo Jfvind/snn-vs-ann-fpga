@@ -13,6 +13,7 @@ libraryDependencies += "org.chipsalliance" %% "chisel" % chiselVersion
 libraryDependencies += "edu.berkeley.cs" %% "chiseltest" % "6.0.0"
 // network.json (service.QuantizedReader); the version Chisel already depends on
 libraryDependencies += "com.lihaoyi" %% "ujson" % "3.1.0"
+libraryDependencies += "com.lihaoyi" %% "upickle" % "3.3.1"
 
 // Slide "Getting Started": the ScalaTest/ScalaCheck bridge for property-based tests
 libraryDependencies += "org.scalatestplus" %%
