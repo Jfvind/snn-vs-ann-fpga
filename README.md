@@ -23,7 +23,5 @@ snn-vs-ann-fpga/
 ├── results/               # raw CSVs + plotting scripts
 ├── report/                # LaTeX report
 └── .github/workflows/     # CI: Python tests + sbt test
-
 ```
-
 </details>
