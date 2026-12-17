@@ -1,6 +1,8 @@
 # snn-vs-ann-fpga
 Measuring SNN on an FPGA compared to conventional ANN.
 
+## Specs
+See [docs/spec.md](docs/spec.md) for the interface and number formats.
 
 <details>
 <summary>Show the file tree</summary>
