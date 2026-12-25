@@ -8,6 +8,7 @@ tonic>=1.4
 numpy>=1.26
 matplotlib>=3.8
 tqdm>=4.66
+pyserial>=3.5
 
 # Test
 pytest>=8.0
