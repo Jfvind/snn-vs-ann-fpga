@@ -50,6 +50,37 @@ class Top(board: Board, mkAccel: Int => Accelerator, nIn: Int) extends RawModule
   }
 }
 
+object Top {
+
+  /** Locate exported weights/<net>_l<layer>_b0.hex files (docs/spec.md).
+    * Uses canonical forward-slash paths so Vivado resolves $readmemh regardless of CWD.
+    */
+  def resolveWeightFiles(
+      net: String,
+      cfg: NetConfig,
+      weightsDir: java.io.File = new java.io.File(sys.env.getOrElse("WEIGHTS_DIR", "../weights"))
+  ): Seq[Option[String]] = {
+    val expected = (0 until cfg.numLayers).map { l =>
+      new java.io.File(weightsDir, s"${net}_l${l + 1}_b0.hex")
+    }
+    val present = expected.filter(_.isFile)
+    if (present.length == expected.length) {
+      expected.map(f => Some(f.getCanonicalPath.replace('\\', '/')))
+    } else if (present.nonEmpty) {
+      val missing = expected.filterNot(_.isFile).map(_.getPath).mkString(", ")
+      throw new IllegalArgumentException(s"incomplete weight export for '$net'; missing: $missing")
+    } else {
+      System.err.println(
+        s"[warn] No weight .hex files found in ${weightsDir.getPath} for '$net' " +
+          s"(expected ${expected.map(_.getName).mkString(", ")}). " +
+          "WeightMem will be uninitialized (pruned to 0 by firtool) until weights are exported " +
+          "or WEIGHTS_DIR is set."
+      )
+      Seq.fill(cfg.numLayers)(None)
+    }
+  }
+}
+
 /** sbt "runMain top.GenTop <board> <accel>", e.g. runMain top.GenTop basys3 dummy */
 object GenTop extends App {
   val boardName = args.lift(0).getOrElse("basys3")
@@ -59,7 +90,16 @@ object GenTop extends App {
 
   val mkAccel: Int => Accelerator = accelName match {
     case "dummy" => n => new DummyAccel(n)
-    case other   => throw new IllegalArgumentException(s"accelerator '$other' not implemented yet")
+    case "snn" =>
+      val weightFiles = Top.resolveWeightFiles("snn", cfg)
+      if (cfg.snnThresholds.isEmpty) {
+        System.err.println(
+          "[warn] config/network.json has no export.snn.threshold entries; " +
+            "falling back to default threshold 128 per layer."
+        )
+      }
+      _ => new snn.SnnCore(cfg, weightInitFiles = weightFiles)
+    case other => throw new IllegalArgumentException(s"accelerator '$other' not implemented yet")
   }
 
   ChiselStage.emitSystemVerilogFile(

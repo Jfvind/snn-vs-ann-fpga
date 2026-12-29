@@ -29,7 +29,8 @@ if {[llength $sources] == 0} {
 read_verilog -sv $sources
 read_xdc "$fpga_dir/constraints/$board.xdc"
 
-synth_design -top Top -part $part
+# ENABLE_INITIAL_MEM_ activates CIRCT-emitted $readmemh blocks for WeightMem BRAM init.
+synth_design -top Top -part $part -verilog_define ENABLE_INITIAL_MEM_
 write_checkpoint -force "$out_dir/post_synth.dcp"
 
 opt_design
