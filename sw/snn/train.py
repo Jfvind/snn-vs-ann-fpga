@@ -85,20 +85,6 @@ def evaluate_golden_snn(qsnn: QuantizedSNN, x_spikes: np.ndarray, y: np.ndarray,
     return correct / len(y)
 
 
-def _load_nmnist_binned(train: bool, timesteps: int, input_size: int, limit: int | None = None) -> Tuple[np.ndarray, np.ndarray]:
-    import tonic
-
-    ds = tonic.datasets.NMNIST(save_to=str(paths.data_dir()), train=train)
-    n = len(ds) if limit is None else min(limit, len(ds))
-    xs = np.empty((n, timesteps, input_size * input_size), dtype=np.uint8)
-    ys = np.empty(n, dtype=np.int64)
-    for idx in range(n):
-        events, label = ds[idx]
-        xs[idx] = datasets.bin_nmnist_events(events, timesteps=timesteps, input_size=input_size)
-        ys[idx] = int(label)
-    return xs, ys
-
-
 def main(argv=None) -> Tuple[float, float]:
     p = argparse.ArgumentParser(description="Train and quantize the SNN on MNIST or N-MNIST.")
     p.add_argument("--dataset", choices=("mnist", "nmnist"), default="mnist")
@@ -130,8 +116,12 @@ def main(argv=None) -> Tuple[float, float]:
         x_train = encoding.rate_encode_lfsr(x_tr_img, timesteps=timesteps, seed=lfsr_seed)
         x_test = encoding.rate_encode_lfsr(x_te_img, timesteps=timesteps, seed=lfsr_seed)
     else:
-        x_train, y_train = _load_nmnist_binned(train=True, timesteps=timesteps, input_size=input_size, limit=args.limit)
-        x_test, y_test = _load_nmnist_binned(train=False, timesteps=timesteps, input_size=input_size, limit=args.limit)
+        x_train, y_train = datasets.load_nmnist(
+            train=True, timesteps=timesteps, input_size=input_size, limit=args.limit
+        )
+        x_test, y_test = datasets.load_nmnist(
+            train=False, timesteps=timesteps, input_size=input_size, limit=args.limit
+        )
 
     model = train_snn_model(
         x_train,

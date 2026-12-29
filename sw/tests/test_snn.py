@@ -75,3 +75,19 @@ def test_snn_mnist_quick_train_if_present():
 
     assert float_acc >= 0.80
     assert abs(float_acc - quant_acc) <= 0.05
+
+
+@pytest.mark.data
+def test_snn_nmnist_quick_train_if_present():
+    if not (paths.data_dir() / "NMNIST").exists():
+        pytest.skip("N-MNIST not downloaded")
+    x_tr, y_tr = datasets.load_nmnist(train=True, timesteps=10, limit=1000)
+    x_te, y_te = datasets.load_nmnist(train=False, timesteps=10, limit=200)
+
+    model = train_snn_model(x_tr, y_tr, layers=[784, 128, 10], leak_shift=3, epochs=3, lr=2e-3)
+    float_acc = evaluate_float_snn(model, x_te, y_te)
+    qsnn = quantize_snn(model, weight_bits=8, leak_shift=3)
+    quant_acc = evaluate_golden_snn(qsnn, x_te, y_te)
+
+    assert float_acc >= 0.50
+    assert abs(float_acc - quant_acc) <= 0.10

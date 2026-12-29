@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+import tonic
 
 from common import datasets, encoding, paths
 
@@ -79,6 +80,49 @@ def test_bin_nmnist_events_downsample_16x16():
     assert binned.shape == (4, 256)
     assert binned[0, 0] == 1
     assert binned[3, 255] == 1
+
+
+def test_latency_encode_single_and_batch():
+    pixels = np.array([0, 1, 128, 255], dtype=np.uint8)
+    spk = encoding.latency_encode(pixels, timesteps=10)
+    assert spk.shape == (10, 4)
+    assert spk.dtype == np.uint8
+    assert spk[:, 0].sum() == 0   # pixel 0 never spikes
+    assert spk[0, 3] == 1         # pixel 255 spikes earliest (t=0)
+    assert spk[9, 1] == 1         # pixel 1 spikes latest (t=9)
+    assert spk[:, 1].sum() == 1   # at most 1 spike per pixel
+    assert spk[:, 2].sum() == 1
+    assert spk[:, 3].sum() == 1
+
+    batch = np.stack([pixels, pixels], axis=0)
+    spk_b = encoding.latency_encode(batch, timesteps=10)
+    assert spk_b.shape == (2, 10, 4)
+    assert np.array_equal(spk_b[0], spk)
+    assert np.array_equal(spk_b[1], spk)
+
+
+def test_load_nmnist_uses_tonic_and_bins(monkeypatch, tmp_path):
+    dtype = np.dtype([("x", np.int16), ("y", np.int16), ("p", np.int8), ("t", np.int64)])
+    fake_events = np.array([(3, 3, 1, 0), (30, 30, 0, 100)], dtype=dtype)
+
+    class FakeNMNIST:
+        def __init__(self, save_to, train):
+            self.save_to = save_to
+            self.train = train
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            return fake_events, idx + 1
+
+    monkeypatch.setattr(tonic.datasets, "NMNIST", FakeNMNIST)
+    xs, ys = datasets.load_nmnist(train=False, timesteps=5, root=tmp_path, input_size=28, limit=2)
+    assert xs.shape == (2, 5, 784)
+    assert xs.dtype == np.uint8
+    assert list(ys) == [1, 2]
+    assert xs[0, 0, 0] == 1
+    assert xs[0, 4, 783] == 1
 
 
 @pytest.mark.data

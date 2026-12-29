@@ -66,6 +66,44 @@ def rate_encode_lfsr(
     return spikes[0] if single else spikes
 
 
+def latency_encode(
+    pixels: np.ndarray,
+    timesteps: int,
+    threshold: int = 0,
+) -> np.ndarray:
+    """Encode uint8 pixel array into single-spike latency-coded trains.
+
+    Pixels > `threshold` emit exactly one spike at t = ((255 - p) * (timesteps - 1)) // 254
+    (brighter pixels spike earlier: 255 -> t=0, 1 -> t=timesteps-1).
+    Pixels <= `threshold` never spike.
+
+    Args:
+        pixels: uint8 array of shape (N_in,) or (B, N_in).
+        timesteps: number of SNN time steps (must be >= 1).
+        threshold: minimum pixel value required to emit a spike (default 0).
+
+    Returns:
+        uint8 {0, 1} array of shape (timesteps, N_in) or (B, timesteps, N_in).
+    """
+    if timesteps <= 0:
+        raise ValueError(f"timesteps must be positive, got {timesteps}")
+    arr = np.asarray(pixels, dtype=np.uint8)
+    single = arr.ndim == 1
+    if single:
+        arr = arr[np.newaxis, :]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D pixel array, got shape {arr.shape}")
+
+    batch_size, n_in = arr.shape
+    spikes = np.zeros((batch_size, timesteps, n_in), dtype=np.uint8)
+    active = arr > threshold
+    if np.any(active):
+        t_idx = ((255 - arr.astype(np.int64)) * (timesteps - 1)) // 254
+        b_idx, p_idx = np.nonzero(active)
+        spikes[b_idx, t_idx[b_idx, p_idx], p_idx] = 1
+    return spikes[0] if single else spikes
+
+
 def spikes_to_events(spikes: np.ndarray) -> np.ndarray:
     """Pack (timesteps, N_in) binary spikes into sorted u16 AER events.
 

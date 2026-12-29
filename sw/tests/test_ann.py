@@ -56,6 +56,24 @@ def test_ann_tiny_train_quantize_and_golden():
     assert abs(float_acc - quant_acc) <= 0.15
 
 
+def test_ann_qat_configurable_bitwidth():
+    rng = np.random.default_rng(3)
+    x = rng.integers(0, 256, size=(64, 16), dtype=np.uint8)
+    y = np.argmax(x[:, :4], axis=1).astype(np.int64)
+
+    model = train_ann_model(
+        x, y, layers=[16, 8, 4], epochs=20, batch_size=16, lr=0.02, seed=0,
+        weight_bits=4, activation_bits=4, qat=True,
+    )
+    float_acc = evaluate_float_ann(model, x, y)
+    qann = quantize_ann(model, calib_x_uint8=x, weight_bits=4, activation_bits=4)
+    assert np.all(np.abs(qann.weights_q[0]) <= 7)
+    quant_acc = evaluate_golden_ann(qann, x, y, activation_bits=4)
+
+    assert float_acc >= 0.65
+    assert abs(float_acc - quant_acc) <= 0.20
+
+
 @pytest.mark.data
 def test_ann_mnist_quick_train_if_present():
     if not (paths.data_dir() / "MNIST").exists():

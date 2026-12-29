@@ -30,10 +30,17 @@ def train_ann_model(
     batch_size: int = 128,
     lr: float = 1e-3,
     seed: int = 0,
+    weight_bits: int | None = 8,
+    activation_bits: int | None = 8,
+    qat: bool = True,
 ) -> MLP:
-    """Train a bias-free MLP on uint8 [0, 255] inputs scaled to [0.0, 1.0]."""
+    """Train a bias-free MLP on uint8 [0, 255] inputs, with QAT enabled by default."""
     torch.manual_seed(seed)
-    model = MLP(layers)
+    model = MLP(
+        layers,
+        weight_bits=weight_bits if qat else None,
+        activation_bits=activation_bits if qat else None,
+    )
     opt = torch.optim.Adam(model.parameters(), lr=lr)
 
     ds = TensorDataset(
@@ -77,6 +84,7 @@ def main(argv=None) -> Tuple[float, float]:
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-qat", action="store_true", help="Disable quantization-aware training")
     p.add_argument("--export", action="store_true", help="Write weights/*.hex and update config/network.json")
     p.add_argument("--weights-dir", type=Path, default=paths.REPO_ROOT / "weights")
     args = p.parse_args(argv)
@@ -97,6 +105,9 @@ def main(argv=None) -> Tuple[float, float]:
         batch_size=args.batch_size,
         lr=args.lr,
         seed=args.seed,
+        weight_bits=common["weight_bits"],
+        activation_bits=common["activation_bits"],
+        qat=not args.no_qat,
     )
     float_acc = evaluate_float_ann(model, x_test, y_test)
 

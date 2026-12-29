@@ -1,11 +1,3 @@
-"""Dataset loaders and preprocessing for MNIST and N-MNIST.
-
-Matches docs/spec.md and docs/assumptions.md:
-- MNIST: uint8 pixels flattened to (input_size * input_size,).
-- N-MNIST: 34x34 sensor center-cropped to 28x28 (x, y in [3, 30]), polarities merged,
-  and binary-OR binned into `timesteps` discrete time steps.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,6 +5,8 @@ from typing import Tuple
 
 import numpy as np
 from PIL import Image
+import tonic
+from torchvision import datasets
 
 from common.paths import data_dir
 
@@ -37,7 +31,7 @@ def load_mnist(
     download: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Load MNIST as (images_uint8[N, input_size^2], labels_int64[N])."""
-    from torchvision import datasets
+
 
     root_path = Path(root) if root is not None else data_dir()
     ds = datasets.MNIST(root=root_path, train=train, download=download)
@@ -98,3 +92,23 @@ def bin_nmnist_events(
     addrs = ys * input_size + xs
     spikes[t_bins, addrs] = 1
     return spikes
+
+
+def load_nmnist(
+    train: bool,
+    timesteps: int,
+    root: Path | None = None,
+    input_size: int = 28,
+    limit: int | None = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Load N-MNIST as binned binary spikes (N, timesteps, input_size^2) and int64 labels."""
+    root_path = Path(root) if root is not None else data_dir()
+    ds = tonic.datasets.NMNIST(save_to=str(root_path), train=train)
+    n = len(ds) if limit is None else min(limit, len(ds))
+    xs = np.empty((n, timesteps, input_size * input_size), dtype=np.uint8)
+    ys = np.empty(n, dtype=np.int64)
+    for idx in range(n):
+        events, label = ds[idx]
+        xs[idx] = bin_nmnist_events(events, timesteps=timesteps, input_size=input_size)
+        ys[idx] = int(label)
+    return xs, ys
