@@ -370,6 +370,8 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
         assert(hw.outCounts == exp.outCounts, "output spike counts mismatch")
         assert(hw.predClass == exp.predClass, "predicted class mismatch")
         assert(hw.activity == exp.activity, "synaptic activity count mismatch")
+        assert(hw.inSpikes == exp.inSpikes, "input spike counter mismatch")
+        assert(hw.layerSpikes == exp.layerSpikes, "per-layer spike counter mismatch")
         assert(hw.cycles > 0)
       }
     }
@@ -736,8 +738,475 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
       assert(hw2.predClass == exp.predClass)
       assert(hw2.outCounts == exp.outCounts)
       assert(hw2.activity == exp.activity)
+      assert(hw2.inSpikes == exp.inSpikes)
+      assert(hw2.layerSpikes == exp.layerSpikes)
       assert(hw2.traces == exp.traces)
       assert(hw2.cycles == cyc1, s"run 1 ($cyc1) must match clean run 2 (${hw2.cycles}) cycles")
+    }
+  }
+
+  it should "run AER event mode with sparse/empty timesteps, zero-event runs, exact spike counters, and bypass sEncode" in {
+    val cfg = NetConfig.tiny.copy(timesteps = 6)
+    val thresholds = Seq(45, 50)
+    // First-half inputs drive hidden 0..3 -> class 2; second-half inputs drive hidden 4..7 -> class 3.
+    val w0 = (0 until cfg.fanOut(0)).map { o =>
+      (0 until cfg.fanIn(0)).map { i =>
+        if (o < 4 && i < 8) 18 else if (o >= 4 && i >= 8) 18 else -4
+      }
+    }
+    val w1 = Seq(
+      Seq(2, 2, 2, 2, 2, 2, 2, 2),
+      Seq(4, 4, 4, 4, 0, 0, 0, 0),
+      Seq(22, 22, 22, 22, -6, -6, -6, -6), // class 2
+      Seq(-6, -6, -6, -6, 22, 22, 22, 22)  // class 3
+    )
+    val weights = Seq(w0, w1)
+
+    // Stream 1: events only at t=1 and t=4 (t=0,2,3,5 empty) -> class 2
+    val events1 = Seq(
+      encodeEvent(1, 0), encodeEvent(1, 1), encodeEvent(1, 2),
+      encodeEvent(4, 0), encodeEvent(4, 3), encodeEvent(4, 4)
+    )
+    // Stream 2: events only at t=0, t=2, t=5 (t=1,3,4 empty) -> class 3
+    val events2 = Seq(
+      encodeEvent(0, 8), encodeEvent(0, 9), encodeEvent(0, 10),
+      encodeEvent(2, 11), encodeEvent(2, 12), encodeEvent(2, 13),
+      encodeEvent(5, 14), encodeEvent(5, 15), encodeEvent(5, 8)
+    )
+    val eventsEmpty = Seq.empty[Int]
+
+    val exp1 = refForwardEvents(cfg, events1, weights, thresholds)
+    val exp2 = refForwardEvents(cfg, events2, weights, thresholds)
+    val expEmpty = refForwardEvents(cfg, eventsEmpty, weights, thresholds)
+    val zeroPixels = Seq.fill(cfg.nIn)(0)
+    val expZeroImg = refForward(cfg, zeroPixels, weights, thresholds)
+
+    assert(exp1.predClass == 2 && exp2.predClass == 3, s"expected classes 2 and 3, got ${exp1.predClass}, ${exp2.predClass}")
+    assert(exp1.inSpikes == 6L && exp2.inSpikes == 9L)
+    assert(exp1.layerSpikes.forall(_ > 0) && exp2.layerSpikes.forall(_ > 0))
+    assert(expEmpty.activity == 0L && expEmpty.inSpikes == 0L && expEmpty.layerSpikes == Seq(0L, 0L))
+
+    test(new SnnCore(cfg, thresholds = thresholds, enableWeightWrite = true)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfg, weights)
+
+      // 1) Sparse AER stream 1 -> class 2
+      loadEvents(c, events1)
+      val hw1 = runInference(c, useEvents = true)
+      assert(hw1.traces == exp1.traces, "AER stream 1 traces mismatch")
+      assert(hw1.outCounts == exp1.outCounts)
+      assert(hw1.predClass == 2)
+      assert(hw1.activity == exp1.activity)
+      assert(hw1.inSpikes == exp1.inSpikes)
+      assert(hw1.layerSpikes == exp1.layerSpikes)
+
+      // 2) Back-to-back sparse AER stream 2 -> class 3
+      loadEvents(c, events2)
+      val hw2 = runInference(c, useEvents = true)
+      assert(hw2.traces == exp2.traces, "AER stream 2 traces mismatch")
+      assert(hw2.outCounts == exp2.outCounts)
+      assert(hw2.predClass == 3)
+      assert(hw2.activity == exp2.activity)
+      assert(hw2.inSpikes == exp2.inSpikes)
+      assert(hw2.layerSpikes == exp2.layerSpikes)
+
+      // 3) Back-to-back zero-event AER run (count = 0, no loadEvents call) -> 0 activity, proves evWrCount reset
+      val hwEmpty = runInference(c, useEvents = true)
+      assert(hwEmpty.traces == expEmpty.traces)
+      assert(hwEmpty.outCounts == Seq(0, 0, 0, 0))
+      assert(hwEmpty.predClass == 0)
+      assert(hwEmpty.activity == 0L)
+      assert(hwEmpty.inSpikes == 0L)
+      assert(hwEmpty.layerSpikes == Seq(0L, 0L))
+
+      // 4) Compare against all-zero rate-coded image: bypassing sEncode saves exactly timesteps * nIn cycles!
+      loadPixels(c, zeroPixels)
+      val hwZeroImg = runInference(c, useEvents = false)
+      assert(hwZeroImg.activity == 0L && hwZeroImg.traces == expZeroImg.traces)
+      assert(
+        hwZeroImg.cycles - hwEmpty.cycles == cfg.timesteps.toLong * cfg.nIn,
+        s"expected AER count=0 to save ${cfg.timesteps * cfg.nIn} encode cycles (img=${hwZeroImg.cycles}, aer=${hwEmpty.cycles})"
+      )
+
+      // 5) Compare sparse AER (class 2) against rate-coded image (class 2): AER takes far fewer cycles!
+      val imgClass2 = Seq.fill(8)(220) ++ Seq.fill(8)(20)
+      loadPixels(c, imgClass2)
+      val hwImg2 = runInference(c, useEvents = false)
+      assert(hwImg2.predClass == 2)
+      assert(
+        hw1.cycles < hwImg2.cycles,
+        s"sparse AER (${hw1.cycles}) should be faster than rate-coded image (${hwImg2.cycles})"
+      )
+    }
+  }
+
+  it should "cleanly alternate between image mode and AER event mode without cross-contamination" in {
+    val cfg = NetConfig.tiny.copy(timesteps = 5)
+    val thresholds = Seq(45, 50)
+    val w0 = (0 until cfg.fanOut(0)).map { o =>
+      (0 until cfg.fanIn(0)).map { i =>
+        if (o < 4 && i < 8) 18 else if (o >= 4 && i >= 8) 18 else -4
+      }
+    }
+    val w1 = Seq(
+      Seq(0, 0, 0, 0, 0, 0, 0, 0),
+      Seq(2, 2, 2, 2, 2, 2, 2, 2),
+      Seq(22, 22, 22, 22, -6, -6, -6, -6), // class 2
+      Seq(-6, -6, -6, -6, 22, 22, 22, 22)  // class 3
+    )
+    val weights = Seq(w0, w1)
+    val pixelsClass2 = Seq.fill(8)(220) ++ Seq.fill(8)(15)
+    val eventsClass3 = Seq(
+      encodeEvent(0, 8), encodeEvent(0, 9), encodeEvent(0, 10),
+      encodeEvent(3, 12), encodeEvent(3, 13), encodeEvent(3, 14)
+    )
+    val eventsClass2 = Seq(
+      encodeEvent(1, 0), encodeEvent(1, 1), encodeEvent(1, 2),
+      encodeEvent(4, 3), encodeEvent(4, 4), encodeEvent(4, 5)
+    )
+
+    val expImg = refForward(cfg, pixelsClass2, weights, thresholds)
+    val expAer3 = refForwardEvents(cfg, eventsClass3, weights, thresholds)
+    val expAer2 = refForwardEvents(cfg, eventsClass2, weights, thresholds)
+    assert(expImg.predClass == 2 && expAer3.predClass == 3 && expAer2.predClass == 2)
+
+    test(new SnnCore(cfg, thresholds = thresholds, enableWeightWrite = true)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfg, weights)
+
+      // 1) Image mode -> class 2
+      loadPixels(c, pixelsClass2)
+      val hwImg1 = runInference(c, useEvents = false)
+      assert(hwImg1.predClass == 2 && hwImg1.traces == expImg.traces && hwImg1.activity == expImg.activity)
+      assert(hwImg1.inSpikes == expImg.inSpikes && hwImg1.layerSpikes == expImg.layerSpikes)
+
+      // 2) AER mode -> class 3
+      loadEvents(c, eventsClass3)
+      val hwAer3 = runInference(c, useEvents = true)
+      assert(hwAer3.predClass == 3 && hwAer3.traces == expAer3.traces && hwAer3.activity == expAer3.activity)
+      assert(hwAer3.inSpikes == expAer3.inSpikes && hwAer3.layerSpikes == expAer3.layerSpikes)
+
+      // 3) Image mode again WITHOUT reloading pixels -> bit-exact match (proves LFSR reset & pixelRam intact)
+      val hwImg2 = runInference(c, useEvents = false)
+      assert(hwImg2 == hwImg1, "image mode after AER must reproduce identical traces, counters, and cycles")
+
+      // 4) Empty AER run -> 0 activity (no stale events from run 2)
+      val hwEmpty = runInference(c, useEvents = true)
+      assert(hwEmpty.activity == 0L && hwEmpty.inSpikes == 0L && hwEmpty.layerSpikes == Seq(0L, 0L))
+
+      // 5) AER mode -> class 2
+      loadEvents(c, eventsClass2)
+      val hwAer2 = runInference(c, useEvents = true)
+      assert(hwAer2.predClass == 2 && hwAer2.traces == expAer2.traces && hwAer2.activity == expAer2.activity)
+      assert(hwAer2.inSpikes == expAer2.inSpikes && hwAer2.layerSpikes == expAer2.layerSpikes)
+    }
+  }
+
+  it should "guard AER out-of-range addr/ts, per-step overflow, maxEvents saturation, and spurious event writes while busy" in {
+    // A) Non-power-of-two nIn=10, timesteps=4, small maxEvents=8: filter invalid addr/ts and drain on saturation.
+    val cfgA = NetConfig.tiny.copy(layers = Seq(10, 6, 3), timesteps = 4)
+    val thrA = Seq(35, 35)
+    val wA0 = (0 until 6).map(o => (0 until 10).map(i => if (i < 5) 15 else 10))
+    val wA1 = Seq(
+      Seq(5, 5, 5, 5, 5, 5),
+      Seq(2, 2, 2, 2, 2, 2),
+      Seq(20, 20, 20, 20, 20, 20)
+    )
+    val weightsA = Seq(wA0, wA1)
+
+    // Mix valid events with out-of-range addr (>= 10) and out-of-range ts (>= 4).
+    // Invalid events must be dropped at ingestion without consuming any of the 8 buffer slots.
+    val mixedEvents = Seq(
+      encodeEvent(0, 10),   // invalid addr == nIn
+      encodeEvent(0, 1023), // invalid max 10-bit addr
+      encodeEvent(0, 0),    // valid #1
+      encodeEvent(4, 1),    // invalid ts == timesteps
+      encodeEvent(63, 2),   // invalid max 6-bit ts
+      encodeEvent(0, 1),    // valid #2
+      encodeEvent(0, 2),    // valid #3
+      encodeEvent(2, 15),   // invalid addr
+      encodeEvent(2, 3),    // valid #4
+      encodeEvent(2, 4),    // valid #5
+      encodeEvent(3, 5),    // valid #6
+      encodeEvent(3, 6),    // valid #7
+      encodeEvent(3, 9)     // valid #8 (exact capacity)
+    )
+    val expMixed = refForwardEvents(cfgA, mixedEvents, weightsA, thrA, maxEvents = 8)
+    assert(expMixed.inSpikes == 8L && expMixed.predClass == 2)
+
+    // Oversized stream: 12 valid events with maxEvents=8 -> ready stays high (no deadlock), first 8 processed.
+    val oversizedEvents = (0 until 12).map(k => encodeEvent(k / 3, k % 10))
+    val expOversized = refForwardEvents(cfgA, oversizedEvents, weightsA, thrA, maxEvents = 8)
+    assert(expOversized.inSpikes == 8L)
+
+    test(new SnnCore(cfgA, thresholds = thrA, enableWeightWrite = true, maxEvents = 8)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfgA, weightsA)
+
+      loadEvents(c, mixedEvents)
+      val hwMixed = runInference(c, useEvents = true)
+      assert(hwMixed.traces == expMixed.traces)
+      assert(hwMixed.activity == expMixed.activity)
+      assert(hwMixed.inSpikes == 8L)
+      assert(hwMixed.layerSpikes == expMixed.layerSpikes)
+      assert(hwMixed.predClass == expMixed.predClass)
+
+      // loadEvents asserts io.event.ready == true on every beat, proving no stall on overflow.
+      loadEvents(c, oversizedEvents)
+      val hwOver = runInference(c, useEvents = true)
+      assert(hwOver.traces == expOversized.traces)
+      assert(hwOver.activity == expOversized.activity)
+      assert(hwOver.inSpikes == 8L)
+      assert(hwOver.layerSpikes == expOversized.layerSpikes)
+      assert(hwOver.predClass == expOversized.predClass)
+    }
+
+    // B) Per-step overflow (>= nIn events in a single timestep) on small nIn=4:
+    // 6 valid events at t=0 (capped at 4) + 2 valid events at t=1 -> total 6 input spikes, no corruption of t=1.
+    val cfgB = NetConfig.tiny.copy(layers = Seq(4, 3, 2), timesteps = 2)
+    val thrB = Seq(25, 25)
+    val weightsB = Seq(
+      Seq.fill(3, 4)(10),
+      Seq(Seq(5, 5, 5), Seq(20, 20, 20))
+    )
+    val perStepOverflowEvents = Seq(
+      encodeEvent(0, 0), encodeEvent(0, 1), encodeEvent(0, 2), encodeEvent(0, 3),
+      encodeEvent(0, 0), encodeEvent(0, 1), // overflow at t=0 -> must be dropped cleanly
+      encodeEvent(1, 2), encodeEvent(1, 3)  // t=1 -> must still be processed!
+    )
+    val expB = refForwardEvents(cfgB, perStepOverflowEvents, weightsB, thrB, maxEvents = 16)
+    assert(expB.inputSpikesByStep == Seq(Seq(0, 1, 2, 3), Seq(2, 3)))
+    assert(expB.inSpikes == 6L && expB.predClass == 1)
+
+    test(new SnnCore(cfgB, thresholds = thrB, enableWeightWrite = true, maxEvents = 16)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfgB, weightsB)
+      loadEvents(c, perStepOverflowEvents)
+      val hwB = runInference(c, useEvents = true)
+      assert(hwB.traces == expB.traces)
+      assert(hwB.activity == expB.activity)
+      assert(hwB.inSpikes == 6L)
+      assert(hwB.layerSpikes == expB.layerSpikes)
+      assert(hwB.predClass == 1)
+    }
+
+    // C) Simultaneous io.event.valid + io.start, spurious io.event.valid & useEvents toggle while busy,
+    // and max timestep = 63 (6-bit boundary).
+    val cfgC = NetConfig.tiny.copy(layers = Seq(4, 3, 2), timesteps = 64)
+    val thrC = Seq(20, 20)
+    val weightsC = Seq(
+      Seq.fill(3, 4)(12),
+      Seq(Seq(2, 2, 2), Seq(15, 15, 15))
+    )
+    val eventsC = Seq(
+      encodeEvent(0, 0), encodeEvent(0, 1),
+      encodeEvent(63, 2), encodeEvent(63, 3) // exercises max 6-bit timestep 63
+    )
+    val expC = refForwardEvents(cfgC, eventsC, weightsC, thrC)
+    assert(expC.inSpikes == 4L && expC.predClass == 1)
+    assert(
+      expC.traces.exists(tr => tr.layer == 1 && tr.timestep == 63 && tr.neuron == 1 && tr.fired),
+      "output neuron 1 must fire on max 6-bit timestep 63"
+    )
+
+    test(new SnnCore(cfgC, thresholds = thrC, enableWeightWrite = true)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfgC, weightsC)
+      loadEvents(c, eventsC)
+
+      // Assert simultaneous io.event.valid + io.start with useEvents=true; ready must be low.
+      c.io.event.valid.poke(true.B)
+      c.io.event.bits.poke(encodeEvent(0, 3).U)
+      c.io.useEvents.poke(true.B)
+      c.io.start.poke(true.B)
+      c.io.event.ready.expect(false.B)
+      c.clock.step()
+      c.io.start.poke(false.B)
+      c.io.event.valid.poke(false.B)
+
+      val traces = ArrayBuffer[TraceEntry]()
+      var done = false
+      var k = 0
+      var pred = -1
+      var act = -1L
+      var inSpk = -1L
+      var layerSpk = Seq.empty[Long]
+      var cyc = -1L
+      while (!done && k < 50000) {
+        c.io.busy.expect(true.B)
+        c.io.event.ready.expect(false.B)
+        // Drive spurious events and flip useEvents while busy.
+        if (k < 4 || k == 15 || k == 50) {
+          c.io.event.valid.poke(true.B)
+          c.io.event.bits.poke(encodeEvent(1, 0).U)
+          c.io.useEvents.poke(false.B)
+        } else {
+          c.io.event.valid.poke(false.B)
+          c.io.useEvents.poke(true.B)
+        }
+        if (c.debug.trace.valid.peek().litToBoolean) {
+          val tb = c.debug.trace.bits
+          traces += TraceEntry(
+            tb.layer.peek().litValue.toInt,
+            tb.timestep.peek().litValue.toInt,
+            tb.neuron.peek().litValue.toInt,
+            tb.vPost.peek().litValue.toInt,
+            tb.fired.peek().litToBoolean
+          )
+        }
+        if (c.io.done.peek().litToBoolean) {
+          done = true
+          pred = c.io.result.peek().litValue.toInt
+          act = c.io.activity.peek().litValue.toLong
+          inSpk = c.debug.inSpikes.peek().litValue.toLong
+          layerSpk = (0 until cfgC.numLayers).map(l => c.debug.layerSpikes(l).peek().litValue.toLong)
+          cyc = c.debug.cycles.peek().litValue.toLong
+        }
+        c.clock.step()
+        k += 1
+      }
+      c.io.event.valid.poke(false.B)
+      assert(done)
+      assert(pred == expC.predClass)
+      assert(act == expC.activity)
+      assert(inSpk == expC.inSpikes)
+      assert(layerSpk == expC.layerSpikes)
+      assert(traces.toSeq == expC.traces)
+      assert(cyc == k.toLong)
+
+      // Back in idle: ready returns high, and spurious events while busy must NOT have entered eventRam.
+      c.io.event.ready.expect(true.B)
+      val hwFollowup = runInference(c, useEvents = true)
+      assert(hwFollowup.activity == 0L && hwFollowup.inSpikes == 0L && hwFollowup.layerSpikes == Seq(0L, 0L))
+
+      // Stray events loaded before an image-mode run must be cleared on image start (not leak into a later AER run).
+      loadEvents(c, Seq(encodeEvent(0, 0), encodeEvent(0, 1)))
+      loadPixels(c, Seq.fill(cfgC.nIn)(0))
+      val hwImgZero = runInference(c, useEvents = false)
+      assert(hwImgZero.activity == 0L && hwImgZero.inSpikes == 0L)
+      val hwAerAfterImg = runInference(c, useEvents = true)
+      assert(hwAerAfterImg.activity == 0L && hwAerAfterImg.inSpikes == 0L)
+    }
+
+    // D) Unsorted / stale evTs < t events (both mid-stream and at the final slot) are safely skipped.
+    val cfgD = NetConfig.tiny.copy(layers = Seq(4, 3, 2), timesteps = 4)
+    val weightsD = Seq(Seq.fill(3, 4)(15), Seq(Seq(5, 5, 5), Seq(20, 20, 20)))
+    val thrD = Seq(15, 15)
+    val unsortedEvents = Seq(
+      encodeEvent(2, 0), // matched at t=2
+      encodeEvent(0, 1), // stale (0 < 2) mid-stream -> skipped
+      encodeEvent(2, 2), // matched at t=2
+      encodeEvent(1, 3)  // stale (1 < 2) at final slot -> skipped cleanly
+    )
+    val expD = refForwardEvents(cfgD, unsortedEvents, weightsD, thrD)
+    assert(expD.inSpikes == 2L && expD.predClass == 1)
+
+    test(new SnnCore(cfgD, thresholds = thrD, enableWeightWrite = true)) { c =>
+      c.clock.setTimeout(0)
+      loadWeights(c, cfgD, weightsD)
+      loadEvents(c, unsortedEvents)
+      val hwD = runInference(c, useEvents = true)
+      assert(hwD.traces == expD.traces)
+      assert(hwD.outCounts == expD.outCounts)
+      assert(hwD.predClass == expD.predClass)
+      assert(hwD.activity == expD.activity)
+      assert(hwD.inSpikes == expD.inSpikes)
+      assert(hwD.layerSpikes == expD.layerSpikes)
+    }
+
+    // E) Constructor guards for AER parameters (10-bit event addr max 1024, maxEvents > 1).
+    assertThrows[IllegalArgumentException] {
+      test(new SnnCore(NetConfig.tiny.copy(layers = Seq(1025, 4)), enableWeightWrite = false)) { _ => }
+    }
+    assertThrows[IllegalArgumentException] {
+      test(new SnnCore(NetConfig.tiny, maxEvents = 1, enableWeightWrite = false)) { _ => }
+    }
+  }
+
+  it should "integrate end-to-end with HostProtocol for 0x02 AER (count=0, sparse, interleaved 0x01, and overflow)" in {
+    val cfg = NetConfig.tiny.copy(timesteps = 5)
+    val thresholds = Seq(45, 50)
+    val w0 = (0 until cfg.fanOut(0)).map { o =>
+      (0 until cfg.fanIn(0)).map { i =>
+        if (o < 4 && i < 8) 18 else if (o >= 4 && i >= 8) 18 else -4
+      }
+    }
+    val w1 = Seq(
+      Seq(0, 0, 0, 0, 0, 0, 0, 0),
+      Seq(4, 4, 4, 4, 0, 0, 0, 0),
+      Seq(22, 22, 22, 22, -6, -6, -6, -6), // class 2
+      Seq(-6, -6, -6, -6, 22, 22, 22, 22)  // class 3
+    )
+    val weights = Seq(w0, w1)
+
+    val eventsClass2 = Seq(
+      encodeEvent(1, 0), encodeEvent(1, 1), encodeEvent(1, 2),
+      encodeEvent(3, 3), encodeEvent(3, 4), encodeEvent(3, 5)
+    )
+    val pixelsClass3 = Seq.fill(8)(15) ++ Seq.fill(8)(220)
+    val eventsClass3 = Seq(
+      encodeEvent(0, 8), encodeEvent(0, 9), encodeEvent(0, 10),
+      encodeEvent(4, 11), encodeEvent(4, 12), encodeEvent(4, 13)
+    )
+
+    val expZero = refForwardEvents(cfg, Seq.empty, weights, thresholds)
+    val expAer2 = refForwardEvents(cfg, eventsClass2, weights, thresholds)
+    val expImg3 = refForward(cfg, pixelsClass3, weights, thresholds)
+    val expAer3 = refForwardEvents(cfg, eventsClass3, weights, thresholds)
+    assert(expAer2.predClass == 2 && expImg3.predClass == 3 && expAer3.predClass == 3)
+
+    test(new SnnProtoHarness(cfg, thresholds = thresholds, enableWeightWrite = true)) { c =>
+      c.clock.setTimeout(0)
+      loadProtoWeights(c, weights)
+
+      // 1) 0x02 with count = 0 under TX backpressure
+      val r0 = sendEvents(c, Seq.empty, txBackpressure = true)
+      assert(r0.status == 0x00)
+      assert(r0.predClass == expZero.predClass)
+      assert(r0.protoActivity == 0L)
+      assert(r0.inSpikes == 0L && r0.layerSpikes == Seq(0L, 0L))
+      assert(r0.protoCycles > 0 && r0.protoCycles == r0.coreCycles)
+
+      // 2) 0x02 sparse multi-timestep events -> class 2 under TX backpressure
+      val r1 = sendEvents(c, eventsClass2, txBackpressure = true)
+      assert(r1.status == 0x00)
+      assert(r1.predClass == 2)
+      assert(r1.protoActivity == expAer2.activity)
+      assert(r1.inSpikes == expAer2.inSpikes && r1.layerSpikes == expAer2.layerSpikes)
+      assert(r1.protoCycles > 0 && r1.protoCycles == r1.coreCycles)
+
+      // 3) Interleaved 0x01 image -> class 3 under TX backpressure
+      val r2 = sendImage(c, pixelsClass3, txBackpressure = true)
+      assert(r2.status == 0x00)
+      assert(r2.predClass == 3)
+      assert(r2.protoActivity == expImg3.activity)
+      assert(r2.inSpikes == expImg3.inSpikes && r2.layerSpikes == expImg3.layerSpikes)
+      assert(r2.protoCycles > 0 && r2.protoCycles == r2.coreCycles)
+      assert(r1.protoCycles < r2.protoCycles, "sparse AER inference must take fewer cycles than rate-coded image")
+
+      // 4) Back to 0x02 sparse events -> class 3 under TX backpressure
+      val r3 = sendEvents(c, eventsClass3, txBackpressure = true)
+      assert(r3.status == 0x00)
+      assert(r3.predClass == 3)
+      assert(r3.protoActivity == expAer3.activity)
+      assert(r3.inSpikes == expAer3.inSpikes && r3.layerSpikes == expAer3.layerSpikes)
+      assert(r3.protoCycles > 0 && r3.protoCycles == r3.coreCycles)
+    }
+
+    // 5) Oversized 0x02 stream through HostProtocol (count=24 > evQ depth 16 AND > maxEvents=8): must not deadlock!
+    val overflowEvents = (0 until 24).map(k => encodeEvent(k / 5, k % 8))
+    val expOver = refForwardEvents(cfg, overflowEvents, weights, thresholds, maxEvents = 8)
+    assert(expOver.predClass == 2 && expOver.inSpikes == 8L && expOver.activity > 0)
+    test(new SnnProtoHarness(cfg, thresholds = thresholds, enableWeightWrite = true, maxEvents = 8)) { c =>
+      c.clock.setTimeout(0)
+      loadProtoWeights(c, weights)
+      val rOver = sendEvents(c, overflowEvents, txBackpressure = true)
+      assert(rOver.status == 0x00)
+      assert(rOver.predClass == expOver.predClass)
+      assert(rOver.protoActivity == expOver.activity)
+      assert(rOver.inSpikes == expOver.inSpikes)
+      assert(rOver.layerSpikes == expOver.layerSpikes)
+      assert(rOver.protoCycles == rOver.coreCycles)
     }
   }
 

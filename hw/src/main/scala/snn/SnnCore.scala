@@ -23,6 +23,8 @@ class SnnDebugIO(cfg: NetConfig) extends Bundle {
   private val cntW = log2Ceil(cfg.timesteps + 1)
   val cycles = Output(UInt(32.W))
   val outCounts = Output(Vec(nOut, UInt(cntW.W)))
+  val inSpikes = Output(UInt(32.W))
+  val layerSpikes = Output(Vec(cfg.numLayers, UInt(32.W)))
   val trace = Valid(new CoreTrace(cfg))
 }
 
@@ -36,36 +38,45 @@ class CoreWeightWrite(cfg: NetConfig) extends Bundle {
 
 /** Multi-layer time-multiplexed SNN accelerator implementing Accelerator(cfg.nIn).
   *
-  * For each inference:
-  *   - Resets the 16-bit LFSR, output spike counters, activity, and cycle counter.
-  *   - For t = 0 until cfg.timesteps:
-  *       1. Rate-encodes stored uint8 pixels via LFSR into active input spike indices.
-  *       2. Runs each SnnLayer sequentially, forwarding firing indices to the next layer.
-  *       3. Increments per-class output spike counters on final-layer spikes.
-  *   - Selects the class with the highest spike count (ties go to the lowest index).
+  * Supports two input modes selected by io.useEvents on io.start:
+  *   - Image mode (useEvents = false, 0x01): rate-encodes stored uint8 pixels via the 16-bit LFSR
+  *     at each time step t = 0 until cfg.timesteps.
+  *   - AER event mode (useEvents = true, 0x02): bypasses the LFSR and feeds time-sorted 16-bit
+  *     address-events ([15:10] timestep, [9:0] input address) buffered in eventRam directly into
+  *     layer 0 so only incoming spikes trigger weight reads.
   *
-  * Issue #16 extends this core with the AER event-driven input path (io.useEvents).
+  * For each inference:
+  *   - Resets output spike counters, activity, spike telemetry counters, and cycle counter.
+  *   - Runs each SnnLayer sequentially per timestep, forwarding firing indices to the next layer.
+  *   - Increments per-class output spike counters on final-layer spikes.
+  *   - Selects the class with the highest spike count (ties go to the lowest index).
   */
 class SnnCore(
     val cfg: NetConfig,
     weightInitFiles: Seq[Option[String]] = Seq.empty,
     thresholds: Seq[Int] = Seq.empty,
-    enableWeightWrite: Boolean = false
+    enableWeightWrite: Boolean = false,
+    val maxEvents: Int = 4096
 ) extends Accelerator(cfg.nIn) {
   require(cfg.layers.last <= 16, "output classes must fit in 4-bit AccelIO.result")
   require(cfg.numPe == 1, "SnnCore currently supports num_pe = 1")
   require(cfg.activationBits == 8, "SnnCore requires 8-bit pixels/activations")
+  require(cfg.nIn <= 1024, "AER 10-bit input address field supports at most 1024 inputs")
+  require(maxEvents > 1, "maxEvents must exceed 1 for SyncReadMem")
 
   val nOut = cfg.layers.last
   val cntW = log2Ceil(cfg.timesteps + 1)
   val maxMemW = (0 until cfg.numLayers).map(cfg.memWidth).max
+  val evAddrW = log2Up(maxEvents)
+  val evCntW = log2Up(maxEvents + 1)
 
   val debug = IO(new SnnDebugIO(cfg))
   val weightWr = if (enableWeightWrite) Some(IO(Flipped(Valid(new CoreWeightWrite(cfg))))) else None
 
-  // Input image buffer (written over UART 0x01 before io.start) and rate-encoding LFSR
+  // Input image buffer (0x01), rate-encoding LFSR, and AER event buffer (0x02)
   val pixelRam = Module(new SyncRam(cfg.nIn, UInt(cfg.activationBits.W)))
   val lfsr = Module(new Lfsr16(cfg.lfsrSeed))
+  val eventRam = Module(new SyncRam(maxEvents, UInt(16.W)))
 
   // Per-layer active-spike index buffers and time-multiplexed LIF engines
   val spikeBufs = (0 until cfg.numLayers).map { l =>
@@ -89,17 +100,23 @@ class SnnCore(
     )
   }
 
-  val sIdle :: sEncode :: sLaunchLayer :: sRunLayer :: sArgmax :: Nil = Enum(5)
+  val sIdle :: sEncode :: sLoadEvents :: sLaunchLayer :: sRunLayer :: sArgmax :: Nil = Enum(6)
   val state = RegInit(sIdle)
 
   val t = RegInit(0.U(log2Up(cfg.timesteps max 2).W))
   val curLayer = RegInit(0.U(log2Up(cfg.numLayers max 2).W))
   val pixEval = RegInit(0.U(log2Up(cfg.nIn).W))
+  val useEventsReg = RegInit(false.B)
+  val evWrCount = RegInit(0.U(evCntW.W))
+  val evTotal = RegInit(0.U(evCntW.W))
+  val evRdPtr = RegInit(0.U(evCntW.W))
   val spikeCounts = (0 until cfg.numLayers).map { l =>
     RegInit(0.U(log2Up(cfg.fanIn(l) + 1).W))
   }
   val outCounts = RegInit(VecInit(Seq.fill(nOut)(0.U(cntW.W))))
   val totalActivity = RegInit(0.U(32.W))
+  val inSpikesTotal = RegInit(0.U(32.W))
+  val layerSpikesTotal = RegInit(VecInit(Seq.fill(cfg.numLayers)(0.U(32.W))))
   val cycleCount = RegInit(0.U(32.W))
   val resultReg = RegInit(0.U(4.W))
 
@@ -120,8 +137,24 @@ class SnnCore(
   lfsr.io.resetSeed := false.B
   lfsr.io.step := false.B
 
-  // TODO (#16): buffer AER events in event RAM and feed layer 0 when io.useEvents is asserted.
-  io.event.ready := true.B
+  // AER event ingestion while idle (HostProtocol drains evQ before pulsing start).
+  // Keep ready high while idle even if full so oversized streams drain without deadlock;
+  // drop events with out-of-range timestep or input address before storing.
+  val evInTs = io.event.bits(15, 10)
+  val evInAddr = io.event.bits(9, 0)
+  val evInValid = (evInTs < cfg.timesteps.U) && (evInAddr < cfg.nIn.U)
+  val canAcceptEvent = (state === sIdle) && !io.start
+  val storeEvent = canAcceptEvent && io.event.valid && evInValid && (evWrCount < maxEvents.U)
+
+  io.event.ready := canAcceptEvent
+  eventRam.io.wr.valid := storeEvent
+  eventRam.io.wr.bits.addr := evWrCount(evAddrW - 1, 0)
+  eventRam.io.wr.bits.data := io.event.bits
+  eventRam.io.rdAddr := 0.U
+  eventRam.io.rdEn := false.B
+  when(storeEvent) {
+    evWrCount := evWrCount + 1.U
+  }
 
   // Connect each layer's spike-buffer read port, test weight-write port, and default controls.
   for ((layer, l) <- layers.zipWithIndex) {
@@ -146,10 +179,10 @@ class SnnCore(
     }
   }
 
-  // Layer 0 input spike buffer is written by sEncode (and AER in #16).
+  // Layer 0 input spike buffer is written by sEncode (image mode) or sLoadEvents (AER mode).
   spikeBufs(0).io.wr.valid := false.B
   spikeBufs(0).io.wr.bits.addr := spikeCounts(0)(log2Up(cfg.nIn) - 1, 0)
-  spikeBufs(0).io.wr.bits.data := pixEval
+  spikeBufs(0).io.wr.bits.data := 0.U
 
   // Hidden-layer output spikes stream directly into the next layer's spike buffer.
   for (l <- 1 until cfg.numLayers) {
@@ -159,6 +192,13 @@ class SnnCore(
     spikeBufs(l).io.wr.bits.data := prev.io.outSpike.bits
     when(prev.io.outSpike.valid) {
       spikeCounts(l) := spikeCounts(l) + 1.U
+    }
+  }
+
+  // Per-layer emitted spike counters for activity/energy-proxy telemetry (pruned in Top.sv).
+  for ((layer, l) <- layers.zipWithIndex) {
+    when(layer.io.outSpike.valid) {
+      layerSpikesTotal(l) := layerSpikesTotal(l) + 1.U
     }
   }
 
@@ -181,6 +221,8 @@ class SnnCore(
 
   debug.cycles := Mux(state === sArgmax, cycleCount + 1.U, cycleCount)
   debug.outCounts := outCounts
+  debug.inSpikes := inSpikesTotal
+  debug.layerSpikes := layerSpikesTotal
   debug.trace.valid := false.B
   debug.trace.bits.layer := 0.U
   debug.trace.bits.timestep := t
@@ -200,20 +242,38 @@ class SnnCore(
   switch(state) {
     is(sIdle) {
       when(io.start) {
-        lfsr.io.resetSeed := true.B
         t := 0.U
         curLayer := 0.U
         pixEval := 0.U
+        useEventsReg := io.useEvents
         spikeCounts(0) := 0.U
         for (c <- 0 until nOut) {
           outCounts(c) := 0.U
         }
         totalActivity := 0.U
+        inSpikesTotal := 0.U
+        for (l <- 0 until cfg.numLayers) {
+          layerSpikesTotal(l) := 0.U
+        }
         cycleCount := 0.U
+        evWrCount := 0.U
 
-        pixelRam.io.rdAddr := 0.U
-        pixelRam.io.rdEn := true.B
-        state := sEncode
+        when(io.useEvents) {
+          evTotal := evWrCount
+          evRdPtr := 0.U
+          when(evWrCount === 0.U) {
+            state := sLaunchLayer
+          }.otherwise {
+            eventRam.io.rdAddr := 0.U
+            eventRam.io.rdEn := true.B
+            state := sLoadEvents
+          }
+        }.otherwise {
+          lfsr.io.resetSeed := true.B
+          pixelRam.io.rdAddr := 0.U
+          pixelRam.io.rdEn := true.B
+          state := sEncode
+        }
       }
     }
 
@@ -222,7 +282,9 @@ class SnnCore(
       lfsr.io.step := true.B
       when(spiked) {
         spikeBufs(0).io.wr.valid := true.B
+        spikeBufs(0).io.wr.bits.data := pixEval
         spikeCounts(0) := spikeCounts(0) + 1.U
+        inSpikesTotal := inSpikesTotal + 1.U
       }
 
       when(pixEval === (cfg.nIn - 1).U) {
@@ -233,6 +295,36 @@ class SnnCore(
         pixelRam.io.rdAddr := nextPix
         pixelRam.io.rdEn := true.B
         pixEval := nextPix
+      }
+    }
+
+    is(sLoadEvents) {
+      // eventRam.io.rdData holds eventRam[evRdPtr] (prefetched on the prior cycle).
+      val evWord = eventRam.io.rdData
+      val evTs = evWord(15, 10)
+      val evAddr = evWord(9, 0)
+      val nextPtr = evRdPtr + 1.U
+
+      when(evTs > t) {
+        // Remaining events belong to future time steps; keep evRdPtr pointing here.
+        curLayer := 0.U
+        state := sLaunchLayer
+      }.otherwise {
+        // Consume events matching current timestep t (defensively skip stale evTs < t).
+        when((evTs === t) && (evAddr < cfg.nIn.U) && (spikeCounts(0) < cfg.nIn.U)) {
+          spikeBufs(0).io.wr.valid := true.B
+          spikeBufs(0).io.wr.bits.data := evAddr(log2Up(cfg.nIn) - 1, 0)
+          spikeCounts(0) := spikeCounts(0) + 1.U
+          inSpikesTotal := inSpikesTotal + 1.U
+        }
+        evRdPtr := nextPtr
+        when(nextPtr === evTotal) {
+          curLayer := 0.U
+          state := sLaunchLayer
+        }.otherwise {
+          eventRam.io.rdAddr := nextPtr(evAddrW - 1, 0)
+          eventRam.io.rdEn := true.B
+        }
       }
     }
 
@@ -261,11 +353,21 @@ class SnnCore(
             }.otherwise {
               t := t + 1.U
               curLayer := 0.U
-              pixEval := 0.U
               spikeCounts(0) := 0.U
-              pixelRam.io.rdAddr := 0.U
-              pixelRam.io.rdEn := true.B
-              state := sEncode
+              when(useEventsReg) {
+                when(evRdPtr < evTotal) {
+                  eventRam.io.rdAddr := evRdPtr(evAddrW - 1, 0)
+                  eventRam.io.rdEn := true.B
+                  state := sLoadEvents
+                }.otherwise {
+                  state := sLaunchLayer
+                }
+              }.otherwise {
+                pixEval := 0.U
+                pixelRam.io.rdAddr := 0.U
+                pixelRam.io.rdEn := true.B
+                state := sEncode
+              }
             }
           }
         }
