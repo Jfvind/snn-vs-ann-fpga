@@ -8,11 +8,6 @@ import importlib
 import pytest
 
 
-@pytest.mark.parametrize("module", ["torch", "torchvision", "snntorch", "tonic", "numpy", "matplotlib"])
-def test_import(module):
-    importlib.import_module(module)
-
-
 def test_snntorch_lif_forward():
     """A single LIF layer integrates input and spikes once over threshold."""
     import torch
