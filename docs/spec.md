@@ -76,9 +76,12 @@ flowchart LR
 | Encoding | `snn.encoding` | `rate_lfsr` |
 | LFSR seed | `snn.lfsr_seed` | `0xACE1` |
 
-- **MNIST encoding:** done on-chip. Pixel `p` spikes when `p > lfsr[7:0]`.
-  The 16-bit LFSR (taps 16, 14, 13, 11) advances once per pixel per step. The
-  golden model uses the same LFSR, so results are bit-exact.
+- **MNIST encoding:** done on-chip. Pixel `p` spikes when `p > lfsr[7:0]`
+  (compared before stepping). The 16-bit right-shifting Fibonacci LFSR
+  (taps 16, 14, 13, 11: `fb = state[0] ^ state[2] ^ state[3] ^ state[5]`,
+  `next = {fb, state[15:1]}`) resets to `lfsr_seed` at the start of each
+  inference and advances once per pixel per step. The golden model uses the
+  same LFSR, so results are bit-exact.
 - **N-MNIST:** center-cropped to 28x28, polarities merged, binned into
   `timesteps` bins in Python, and sent as events.
 - **Classification:** output spike count over all steps, then argmax.
