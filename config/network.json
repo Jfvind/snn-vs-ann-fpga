@@ -1,6 +1,10 @@
 {
   "common": {
-    "layers": [784, 128, 10],
+    "layers": [
+      784,
+      128,
+      10
+    ],
     "input_size": 28,
     "weight_bits": 8,
     "activation_bits": 8,
@@ -19,7 +23,27 @@
   },
   "export": {
     "_comment": "Written by the export script. Do not edit by hand.",
-    "ann": { "weight_scale": [], "requant_m": [], "requant_s": [] },
-    "snn": { "weight_scale": [], "threshold": [] }
+    "ann": {
+      "weight_scale": [
+        0.005802698961393101,
+        0.006867873387073908
+      ],
+      "requant_m": [
+        29234
+      ],
+      "requant_s": [
+        26
+      ]
+    },
+    "snn": {
+      "weight_scale": [
+        0.002819448709487915,
+        0.0025137613608142524
+      ],
+      "threshold": [
+        355,
+        398
+      ]
+    }
   }
 }
