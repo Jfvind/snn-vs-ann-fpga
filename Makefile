@@ -15,6 +15,9 @@ SBT    ?= $(SBT_DEFAULT)
 PYTHON ?= $(PYTHON_DEFAULT)
 
 
+BOARD ?= basys3
+ACCEL ?= dummy
+
 .PHONY: test hw-test sw-test data placeholder
 
 # ==========================================================
@@ -39,7 +42,21 @@ data:
 
 
 # =========================================================
-# Board generation
+# Hardware
 # =========================================================
-placeholder:
-	cd hw && $(SBT) "runMain PlaceholderGen"
+# make verilog BOARD=pynqz2 ACCEL=dummy
+verilog:
+	cd hw && $(SBT) "runMain top.GenTop $(BOARD) $(ACCEL)"
+
+fpga: verilog
+	cd fpga && $(VIVADO) -mode batch -nojournal -log build/vivado_$(BOARD).log -source build.tcl -tclargs $(BOARD)
+
+program:
+	cd fpga && $(VIVADO) -mode batch -nojournal -nolog -source program.tcl -tclargs $(BOARD)
+
+
+# =========================================================
+# Report
+# =========================================================
+report-pdf:
+	cd report && latexmk -pdf -outdir=build main.tex

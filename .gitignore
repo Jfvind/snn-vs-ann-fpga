@@ -86,6 +86,7 @@ xsim.dir/
 *.ltx
 *.mcs
 *.prm
+hw/generated
 vivado*.zip
 webtalk*
 usage_statistics_webtalk.*
