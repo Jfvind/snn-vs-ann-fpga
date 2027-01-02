@@ -14,15 +14,28 @@ class NeuronTrace(fanOut: Int, memWidth: Int) extends Bundle {
   val fired = Bool()
 }
 
-/** Time-multiplexed LIF neuron layer with membrane potentials stored in BRAM (SyncRam)
-  * and row-major int8 weights stored in WeightMem.
+/** Banked weight-write bundle for runtime weight loading in unit tests.
+  * Matches docs/spec.md: neuron o resides in bank (o % P) at address (o / P) * fanIn + i.
+  */
+class BankedMemWrite[T <: Data](numBanks: Int, maxBankDepth: Int, gen: T) extends Bundle {
+  val bank = UInt(log2Up(numBanks max 2).W)
+  val addr = UInt(log2Up(maxBankDepth).W)
+  val data = gen
+}
+
+/** Time-multiplexed LIF neuron layer with banked BRAM membrane potentials (SyncRam)
+  * and banked int8 weights (WeightMem) supporting common.num_pe >= 1 parallelism.
   *
-  * For a single time step, walks neurons o = 0 until fanOut:
-  *   1. Read V[o] from membrane BRAM (or 0 on firstStep so no clear pass is needed)
-  *   2. Leak: V <- V - (V >> leakShift)
-  *   3. Integrate: for each active input spike index i in the caller's spike buffer,
-  *      read W[o, i] from WeightMem and accumulate V <- V + W[o, i] (1 spike/cycle pipelined)
-  *   4. Fire & reset: emit outSpike if V >= threshold, write V_next back to BRAM
+  * With P = numPe (effective banks effPe = numPe min fanOut), neuron o resides in
+  * bank (o % effPe) at group g = o / effPe and weight address g * fanIn + i.
+  *
+  * For a single time step, walks neuron groups g = 0 until ceil(fanOut / effPe):
+  *   1. sLeak: Read V[g] from each active bank's membrane BRAM (or 0 on firstStep) and leak in parallel.
+  *   2. sIntegrate: Broadcast each active input spike index i to all active weight banks and
+  *      accumulate V[p] <- V[p] + W_p[g, i] in parallel (1 spike/cycle pipelined).
+  *   3. sFire: Emit spikes and traces in exact ascending neuron order 0 .. fanOut-1 and write V_next
+  *      back to membrane BRAM. When effPe == 1 this runs in a single cycle per neuron; when effPe > 1
+  *      it drains active lanes 0 .. activeInGroup-1 one per cycle.
   *
   * Only active input spikes trigger weight reads, keeping the datapath natively
   * event-driven for both LFSR rate-coded MNIST (#15) and AER N-MNIST (#16).
@@ -35,20 +48,49 @@ class SnnLayer(
     val leakShift: Int,
     val threshold: Int,
     val resetSubtract: Boolean,
-    val weightInitFile: Option[String] = None
+    val weightInitFile: Option[String] = None,
+    val numPe: Int = 1,
+    val weightBankInitFiles: Seq[Option[String]] = Seq.empty
 ) extends Module {
   require(fanIn > 1 && fanOut > 1, "layer dimensions must exceed 1 for SyncReadMem")
+  require(numPe >= 1, s"numPe must be >= 1, got $numPe")
   require(leakShift >= 0 && leakShift < memWidth, s"invalid leakShift=$leakShift for memWidth=$memWidth")
   require(
     threshold >= 0 && BigInt(threshold) < (BigInt(1) << (memWidth - 1)),
     s"threshold=$threshold out of range for signed memWidth=$memWidth"
   )
 
-  val weightDepth = fanOut * fanIn
-  val weightAddrW = log2Up(weightDepth)
+  val effPe = numPe min fanOut
+  val numGroups = (fanOut + effPe - 1) / effPe
+  val lastGroupActive = if (fanOut % effPe == 0) effPe else (fanOut % effPe)
+
+  val bankNeurons: Seq[Int] = (0 until effPe).map(b => (fanOut - 1 - b) / effPe + 1)
+  val bankWeightDepths: Seq[Int] = bankNeurons.map(_ * fanIn)
+  val bankWeightAddrWs: Seq[Int] = bankWeightDepths.map(d => log2Up(d))
+  val bankMemDepths: Seq[Int] = bankNeurons.map(_ max 2)
+  val bankMemAddrWs: Seq[Int] = bankMemDepths.map(d => log2Up(d))
+
+  val maxBankWeightDepth = numGroups * fanIn
+  val rowBaseW = log2Up(maxBankWeightDepth)
   val inIdxW = log2Up(fanIn)
   val inCntW = log2Up(fanIn + 1)
   val outIdxW = log2Up(fanOut)
+  val grpIdxW = log2Up(numGroups max 2)
+
+  val resolvedBankInitFiles: Seq[Option[String]] =
+    if (weightBankInitFiles.nonEmpty) {
+      require(
+        weightBankInitFiles.length == effPe,
+        s"expected $effPe weight bank init files (numPe=$numPe, fanOut=$fanOut), got ${weightBankInitFiles.length}"
+      )
+      weightBankInitFiles
+    } else {
+      require(
+        weightInitFile.isEmpty || effPe == 1,
+        "use weightBankInitFiles when effPe > 1"
+      )
+      Seq.fill(effPe)(weightInitFile)
+    }
 
   val io = IO(new Bundle {
     val start = Input(Bool())
@@ -61,7 +103,7 @@ class SnnLayer(
     val inSpikeRdData = Input(UInt(inIdxW.W))
 
     // Optional weight write port for unit tests (tie wr.valid low for synthesis)
-    val weightWr = Flipped(Valid(new MemWrite(weightDepth, SInt(weightBits.W))))
+    val weightWr = Flipped(Valid(new BankedMemWrite(effPe, maxBankWeightDepth, SInt(weightBits.W))))
 
     val busy = Output(Bool())
     val done = Output(Bool())
@@ -70,32 +112,47 @@ class SnnLayer(
     val memTrace = Valid(new NeuronTrace(fanOut, memWidth))
   })
 
-  val weights = Module(new WeightMem(weightDepth, weightBits, weightInitFile))
-  val memRam = Module(new SyncRam(fanOut, SInt(memWidth.W)))
+  val weightBanks = (0 until effPe).map { p =>
+    Module(new WeightMem(bankWeightDepths(p), weightBits, resolvedBankInitFiles(p)))
+  }
+  val memRams = (0 until effPe).map { p =>
+    Module(new SyncRam(bankMemDepths(p), SInt(memWidth.W)))
+  }
 
   val sIdle :: sLeak :: sIntegrate :: sFire :: Nil = Enum(4)
   val state = RegInit(sIdle)
 
-  val o = RegInit(0.U(outIdxW.W))
-  val rowBase = RegInit(0.U(weightAddrW.W))
+  val g = RegInit(0.U(grpIdxW.W))
+  val rowBase = RegInit(0.U(rowBaseW.W))
+  val neuronBase = if (effPe > 1) Some(RegInit(0.U(outIdxW.W))) else None
+  val lane = if (effPe > 1) Some(RegInit(0.U(log2Up(effPe).W))) else None
   val k = RegInit(0.U(inCntW.W))
   val nSpikesReg = RegInit(0.U(inCntW.W))
   val firstStepReg = RegInit(false.B)
-  val vAcc = RegInit(0.S(memWidth.W))
+  val vAcc = RegInit(VecInit(Seq.fill(effPe)(0.S(memWidth.W))))
   val s1Valid = RegInit(false.B)
   val s2Valid = RegInit(false.B)
   val synEventsReg = RegInit(0.U(32.W))
 
-  // Defaults
-  weights.io.wr := io.weightWr
-  weights.io.rdAddr := 0.U
-  weights.io.rdEn := false.B
+  val isLastGroup = g === (numGroups - 1).U
+  val activeInGroup = Mux(isLastGroup, lastGroupActive.U(log2Up(effPe + 1).W), effPe.U(log2Up(effPe + 1).W))
+  def laneActiveAt(p: Int, lastGrp: Bool): Bool =
+    if (p < lastGroupActive) true.B else !lastGrp
 
-  memRam.io.rdAddr := 0.U
-  memRam.io.rdEn := false.B
-  memRam.io.wr.valid := false.B
-  memRam.io.wr.bits.addr := o
-  memRam.io.wr.bits.data := 0.S
+  // Defaults
+  for (p <- 0 until effPe) {
+    weightBanks(p).io.wr.valid := io.weightWr.valid && (io.weightWr.bits.bank === p.U)
+    weightBanks(p).io.wr.bits.addr := io.weightWr.bits.addr(bankWeightAddrWs(p) - 1, 0)
+    weightBanks(p).io.wr.bits.data := io.weightWr.bits.data
+    weightBanks(p).io.rdAddr := 0.U
+    weightBanks(p).io.rdEn := false.B
+
+    memRams(p).io.rdAddr := 0.U
+    memRams(p).io.rdEn := false.B
+    memRams(p).io.wr.valid := false.B
+    memRams(p).io.wr.bits.addr := g(bankMemAddrWs(p) - 1, 0)
+    memRams(p).io.wr.bits.data := 0.S
+  }
 
   io.inSpikeRdAddr := 0.U
   io.inSpikeRdEn := false.B
@@ -103,34 +160,43 @@ class SnnLayer(
   io.busy := state =/= sIdle
   io.done := false.B
   io.outSpike.valid := false.B
-  io.outSpike.bits := o
+  io.outSpike.bits := 0.U
   io.synEvents := synEventsReg
   io.memTrace.valid := false.B
-  io.memTrace.bits.neuron := o
+  io.memTrace.bits.neuron := 0.U
   io.memTrace.bits.vPost := 0.S
   io.memTrace.bits.fired := false.B
 
   switch(state) {
     is(sIdle) {
       when(io.start) {
-        o := 0.U
+        g := 0.U
         rowBase := 0.U
+        neuronBase.foreach(_ := 0.U)
+        lane.foreach(_ := 0.U)
         k := 0.U
         nSpikesReg := io.numInSpikes
         firstStepReg := io.firstStep
         synEventsReg := 0.U
         s1Valid := false.B
         s2Valid := false.B
-        memRam.io.rdAddr := 0.U
-        memRam.io.rdEn := !io.firstStep
+        for (p <- 0 until effPe) {
+          memRams(p).io.rdAddr := 0.U
+          memRams(p).io.rdEn := !io.firstStep
+        }
         state := sLeak
       }
     }
 
     is(sLeak) {
-      val vOld = Mux(firstStepReg, 0.S(memWidth.W), memRam.io.rdData)
-      vAcc := LifUnit.leak(vOld, leakShift)
+      for (p <- 0 until effPe) {
+        val vOld = Mux(firstStepReg, 0.S(memWidth.W), memRams(p).io.rdData)
+        when(laneActiveAt(p, isLastGroup)) {
+          vAcc(p) := LifUnit.leak(vOld, leakShift)
+        }
+      }
       when(nSpikesReg === 0.U) {
+        lane.foreach(_ := 0.U)
         state := sFire
       }.otherwise {
         io.inSpikeRdAddr := 0.U
@@ -152,48 +218,99 @@ class SnnLayer(
       }
       s1Valid := reqNext
 
-      // Stage 1: use returned spike index i to fetch W[o, i]
+      // Stage 1: broadcast returned spike index i to all active weight banks
+      val wAddr = rowBase + io.inSpikeRdData
       when(s1Valid) {
-        weights.io.rdAddr := rowBase + io.inSpikeRdData
-        weights.io.rdEn := true.B
+        for (p <- 0 until effPe) {
+          weightBanks(p).io.rdAddr := wAddr(bankWeightAddrWs(p) - 1, 0)
+          weightBanks(p).io.rdEn := laneActiveAt(p, isLastGroup)
+        }
       }
       s2Valid := s1Valid
 
-      // Stage 2: accumulate returned weight into membrane potential
+      // Stage 2: accumulate returned weights in parallel across active banks
       when(s2Valid) {
-        vAcc := vAcc + weights.io.rdData
-        synEventsReg := synEventsReg + 1.U
+        for (p <- 0 until effPe) {
+          when(laneActiveAt(p, isLastGroup)) {
+            vAcc(p) := vAcc(p) + weightBanks(p).io.rdData
+          }
+        }
+        synEventsReg := synEventsReg + activeInGroup
       }
 
       when(!reqNext && !s1Valid && s2Valid) {
+        lane.foreach(_ := 0.U)
         state := sFire
       }
     }
 
     is(sFire) {
-      val (fired, vNext) = LifUnit.fireReset(vAcc, threshold.S(memWidth.W), resetSubtract)
-      memRam.io.wr.valid := true.B
-      memRam.io.wr.bits.addr := o
-      memRam.io.wr.bits.data := vNext
+      if (effPe == 1) {
+        val (fired, vNext) = LifUnit.fireReset(vAcc(0), threshold.S(memWidth.W), resetSubtract)
+        memRams(0).io.wr.valid := true.B
+        memRams(0).io.wr.bits.addr := g(bankMemAddrWs(0) - 1, 0)
+        memRams(0).io.wr.bits.data := vNext
 
-      io.outSpike.valid := fired
-      io.outSpike.bits := o
+        io.outSpike.valid := fired
+        io.outSpike.bits := g(outIdxW - 1, 0)
 
-      io.memTrace.valid := true.B
-      io.memTrace.bits.neuron := o
-      io.memTrace.bits.vPost := vNext
-      io.memTrace.bits.fired := fired
+        io.memTrace.valid := true.B
+        io.memTrace.bits.neuron := g(outIdxW - 1, 0)
+        io.memTrace.bits.vPost := vNext
+        io.memTrace.bits.fired := fired
 
-      when(o === (fanOut - 1).U) {
-        io.done := true.B
-        state := sIdle
-      }.otherwise {
-        val nextO = o + 1.U
-        o := nextO
-        rowBase := rowBase + fanIn.U
-        memRam.io.rdAddr := nextO
-        memRam.io.rdEn := !firstStepReg
-        state := sLeak
+        when(isLastGroup) {
+          io.done := true.B
+          state := sIdle
+        }.otherwise {
+          val nextG = g + 1.U
+          g := nextG
+          rowBase := rowBase + fanIn.U
+          memRams(0).io.rdAddr := nextG(bankMemAddrWs(0) - 1, 0)
+          memRams(0).io.rdEn := !firstStepReg
+          state := sLeak
+        }
+      } else {
+        val curLane = lane.get
+        val curNeuron = neuronBase.get + curLane
+        val (fired, vNext) = LifUnit.fireReset(vAcc(curLane), threshold.S(memWidth.W), resetSubtract)
+
+        for (p <- 0 until effPe) {
+          when(curLane === p.U) {
+            memRams(p).io.wr.valid := true.B
+            memRams(p).io.wr.bits.addr := g(bankMemAddrWs(p) - 1, 0)
+            memRams(p).io.wr.bits.data := vNext
+          }
+        }
+
+        io.outSpike.valid := fired
+        io.outSpike.bits := curNeuron
+
+        io.memTrace.valid := true.B
+        io.memTrace.bits.neuron := curNeuron
+        io.memTrace.bits.vPost := vNext
+        io.memTrace.bits.fired := fired
+
+        val lastLane = curLane === (activeInGroup - 1.U)
+        when(lastLane) {
+          when(isLastGroup) {
+            io.done := true.B
+            state := sIdle
+          }.otherwise {
+            val nextG = g + 1.U
+            val nextIsLast = nextG === (numGroups - 1).U
+            g := nextG
+            rowBase := rowBase + fanIn.U
+            neuronBase.get := neuronBase.get + effPe.U
+            for (p <- 0 until effPe) {
+              memRams(p).io.rdAddr := nextG(bankMemAddrWs(p) - 1, 0)
+              memRams(p).io.rdEn := !firstStepReg && laneActiveAt(p, nextIsLast)
+            }
+            state := sLeak
+          }
+        }.otherwise {
+          curLane := curLane + 1.U
+        }
       }
     }
   }

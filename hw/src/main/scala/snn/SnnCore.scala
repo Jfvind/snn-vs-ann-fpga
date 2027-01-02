@@ -30,9 +30,14 @@ class SnnDebugIO(cfg: NetConfig) extends Bundle {
 
 /** Runtime weight-write bundle used in unit tests when .hex files are not provided. */
 class CoreWeightWrite(cfg: NetConfig) extends Bundle {
-  private val maxDepth = (0 until cfg.numLayers).map(l => cfg.fanOut(l) * cfg.fanIn(l)).max
+  private val maxBankDepth = (0 until cfg.numLayers).map { l =>
+    val effPe = cfg.effPe(l)
+    val numGroups = (cfg.fanOut(l) + effPe - 1) / effPe
+    numGroups * cfg.fanIn(l)
+  }.max
   val layer = UInt(log2Up(cfg.numLayers max 2).W)
-  val addr = UInt(log2Up(maxDepth).W)
+  val bank = UInt(log2Up(cfg.numPe max 2).W)
+  val addr = UInt(log2Up(maxBankDepth).W)
   val data = SInt(cfg.weightBits.W)
 }
 
@@ -53,16 +58,20 @@ class CoreWeightWrite(cfg: NetConfig) extends Bundle {
   */
 class SnnCore(
     val cfg: NetConfig,
-    weightInitFiles: Seq[Option[String]] = Seq.empty,
+    weightInitFiles: Seq[Seq[Option[String]]] = Seq.empty,
     thresholds: Seq[Int] = Seq.empty,
     enableWeightWrite: Boolean = false,
-    val maxEvents: Int = 4096
+    val maxEvents: Int = 8192
 ) extends Accelerator(cfg.nIn) {
   require(cfg.layers.last <= 16, "output classes must fit in 4-bit AccelIO.result")
-  require(cfg.numPe == 1, "SnnCore currently supports num_pe = 1")
+  require(cfg.numPe >= 1, s"num_pe must be >= 1, got ${cfg.numPe}")
   require(cfg.activationBits == 8, "SnnCore requires 8-bit pixels/activations")
   require(cfg.nIn <= 1024, "AER 10-bit input address field supports at most 1024 inputs")
   require(maxEvents > 1, "maxEvents must exceed 1 for SyncReadMem")
+  require(
+    weightInitFiles.isEmpty || weightInitFiles.length == cfg.numLayers,
+    s"expected 0 or ${cfg.numLayers} weightInitFiles layer entries, got ${weightInitFiles.length}"
+  )
 
   val nOut = cfg.layers.last
   val cntW = log2Ceil(cfg.timesteps + 1)
@@ -85,7 +94,7 @@ class SnnCore(
 
   val layers = (0 until cfg.numLayers).map { l =>
     val thr = thresholds.lift(l).getOrElse(cfg.snnThreshold(l))
-    val initFile = weightInitFiles.lift(l).flatten
+    val bankFiles = weightInitFiles.lift(l).getOrElse(Seq.empty)
     Module(
       new SnnLayer(
         fanIn = cfg.fanIn(l),
@@ -95,7 +104,9 @@ class SnnCore(
         leakShift = cfg.leakShift,
         threshold = thr,
         resetSubtract = cfg.resetSubtract,
-        weightInitFile = initFile
+        weightInitFile = None,
+        numPe = cfg.numPe,
+        weightBankInitFiles = bankFiles
       )
     )
   }
@@ -158,7 +169,9 @@ class SnnCore(
 
   // Connect each layer's spike-buffer read port, test weight-write port, and default controls.
   for ((layer, l) <- layers.zipWithIndex) {
-    val depth = cfg.fanOut(l) * cfg.fanIn(l)
+    val effPe = cfg.effPe(l)
+    val bankW = log2Up(effPe max 2)
+    val maxBankDepth = ((cfg.fanOut(l) + effPe - 1) / effPe) * cfg.fanIn(l)
     spikeBufs(l).io.rdAddr := layer.io.inSpikeRdAddr
     spikeBufs(l).io.rdEn := layer.io.inSpikeRdEn
     layer.io.inSpikeRdData := spikeBufs(l).io.rdData
@@ -169,11 +182,13 @@ class SnnCore(
 
     weightWr match {
       case Some(wr) =>
-        layer.io.weightWr.valid := wr.valid && (wr.bits.layer === l.U)
-        layer.io.weightWr.bits.addr := wr.bits.addr(log2Up(depth) - 1, 0)
+        layer.io.weightWr.valid := wr.valid && (wr.bits.layer === l.U) && (wr.bits.bank < effPe.U)
+        layer.io.weightWr.bits.bank := wr.bits.bank(bankW - 1, 0)
+        layer.io.weightWr.bits.addr := wr.bits.addr(log2Up(maxBankDepth) - 1, 0)
         layer.io.weightWr.bits.data := wr.bits.data
       case None =>
         layer.io.weightWr.valid := false.B
+        layer.io.weightWr.bits.bank := 0.U
         layer.io.weightWr.bits.addr := 0.U
         layer.io.weightWr.bits.data := 0.S
     }

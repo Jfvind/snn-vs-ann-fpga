@@ -52,31 +52,35 @@ class Top(board: Board, mkAccel: Int => Accelerator, nIn: Int) extends RawModule
 
 object Top {
 
-  /** Locate exported weights/<net>_l<layer>_b0.hex files (docs/spec.md).
+  /** Locate exported weights/<net>_l<layer>_b<bank>.hex files (docs/spec.md) for every active bank.
     * Uses canonical forward-slash paths so Vivado resolves $readmemh regardless of CWD.
+    * Layer l resolves effPe = cfg.numPe min cfg.fanOut(l) banks.
     */
   def resolveWeightFiles(
       net: String,
       cfg: NetConfig,
       weightsDir: java.io.File = new java.io.File(sys.env.getOrElse("WEIGHTS_DIR", "../weights"))
-  ): Seq[Option[String]] = {
-    val expected = (0 until cfg.numLayers).map { l =>
-      new java.io.File(weightsDir, s"${net}_l${l + 1}_b0.hex")
+  ): Seq[Seq[Option[String]]] = {
+    val expectedPerLayer = (0 until cfg.numLayers).map { l =>
+      (0 until cfg.effPe(l)).map { b =>
+        new java.io.File(weightsDir, s"${net}_l${l + 1}_b${b}.hex")
+      }
     }
-    val present = expected.filter(_.isFile)
-    if (present.length == expected.length) {
-      expected.map(f => Some(f.getCanonicalPath.replace('\\', '/')))
+    val allExpected = expectedPerLayer.flatten
+    val present = allExpected.filter(_.isFile)
+    if (present.length == allExpected.length) {
+      expectedPerLayer.map(_.map(f => Some(f.getCanonicalPath.replace('\\', '/'))))
     } else if (present.nonEmpty) {
-      val missing = expected.filterNot(_.isFile).map(_.getPath).mkString(", ")
+      val missing = allExpected.filterNot(_.isFile).map(_.getPath).mkString(", ")
       throw new IllegalArgumentException(s"incomplete weight export for '$net'; missing: $missing")
     } else {
       System.err.println(
         s"[warn] No weight .hex files found in ${weightsDir.getPath} for '$net' " +
-          s"(expected ${expected.map(_.getName).mkString(", ")}). " +
+          s"(expected ${allExpected.map(_.getName).mkString(", ")}). " +
           "WeightMem will be uninitialized (pruned to 0 by firtool) until weights are exported " +
           "or WEIGHTS_DIR is set."
       )
-      Seq.fill(cfg.numLayers)(None)
+      expectedPerLayer.map(files => Seq.fill(files.length)(None))
     }
   }
 }

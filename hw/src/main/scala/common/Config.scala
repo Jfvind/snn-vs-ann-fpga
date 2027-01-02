@@ -14,10 +14,26 @@ case class NetConfig(
     leakShift: Int,
     resetSubtract: Boolean,
     lfsrSeed: Int,
-    snnThresholds: Seq[Int] = Seq.empty
+    snnThresholds: Seq[Int] = Seq.empty,
+    bias: Boolean = false,
+    encoding: String = "rate_lfsr",
+    inputSize: Option[Int] = None
 ) {
   require(layers.length >= 2, "need at least an input and an output layer")
+  require(layers.forall(_ > 1), s"every layer dimension must be > 1 for SyncReadMem, got $layers")
+  require(weightBits >= 2, s"weight_bits must be >= 2 for signed weights, got $weightBits")
+  require(activationBits >= 1, s"activation_bits must be >= 1, got $activationBits")
+  require(numPe >= 1, s"num_pe must be >= 1, got $numPe")
   require(timesteps >= 1 && timesteps <= 64, "timesteps must be in 1..64")
+  require(leakShift >= 0, s"leak_shift must be >= 0, got $leakShift")
+  require(!bias, "common.bias = true is not supported by RTL (docs/spec.md)")
+  require(encoding == "rate_lfsr", s"unsupported snn.encoding '$encoding' (expected 'rate_lfsr')")
+  inputSize.foreach { sz =>
+    require(
+      sz > 0 && sz * sz == layers.head,
+      s"common.input_size ($sz) squared (${sz * sz}) must match layers.head (${layers.head})"
+    )
+  }
   require(
     snnThresholds.isEmpty || snnThresholds.length == numLayers,
     s"expected 0 or $numLayers SNN thresholds, got ${snnThresholds.length}"
@@ -27,6 +43,7 @@ case class NetConfig(
   def numLayers: Int = layers.length - 1
   def fanIn(l: Int): Int = layers(l)
   def fanOut(l: Int): Int = layers(l + 1)
+  def effPe(l: Int): Int = numPe min fanOut(l)
 
   def accWidth(l: Int): Int = FixedPoint.accWidth(weightBits, activationBits, fanIn(l))
   def memWidth(l: Int): Int = FixedPoint.memWidth(weightBits, fanIn(l))
@@ -37,6 +54,13 @@ case class NetConfig(
 
 object NetConfig {
   val defaultPath: String = sys.env.getOrElse("NET_CONFIG", "../config/network.json")
+
+  def parseReset(value: String): Boolean = value match {
+    case "subtract" => true
+    case "zero"     => false
+    case other =>
+      throw new IllegalArgumentException(s"invalid snn.reset '$other' (expected 'subtract' or 'zero')")
+  }
 
   def load(path: String = defaultPath): NetConfig = {
     val src = Source.fromFile(path)
@@ -49,6 +73,9 @@ object NetConfig {
       .flatMap(_.obj.get("threshold"))
       .map(_.arr.map(_.num.toInt).toSeq)
       .getOrElse(Seq.empty)
+    val bias = c.obj.get("bias").map(_.bool).getOrElse(false)
+    val inputSize = c.obj.get("input_size").map(_.num.toInt)
+    val encoding = s.obj.get("encoding").map(_.str).getOrElse("rate_lfsr")
     NetConfig(
       layers = c("layers").arr.map(_.num.toInt).toSeq,
       weightBits = c("weight_bits").num.toInt,
@@ -56,9 +83,12 @@ object NetConfig {
       numPe = c("num_pe").num.toInt,
       timesteps = s("timesteps").num.toInt,
       leakShift = s("leak_shift").num.toInt,
-      resetSubtract = s("reset").str == "subtract",
+      resetSubtract = parseReset(s("reset").str),
       lfsrSeed = s("lfsr_seed").num.toInt,
-      snnThresholds = thresholds
+      snnThresholds = thresholds,
+      bias = bias,
+      encoding = encoding,
+      inputSize = inputSize
     )
   }
 

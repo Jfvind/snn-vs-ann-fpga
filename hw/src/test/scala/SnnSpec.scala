@@ -453,17 +453,7 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
 
     test(new SnnProtoHarness(cfg, thresholds = thresholds, enableWeightWrite = true)) { c =>
       c.clock.setTimeout(0)
-      val wr = c.io.weightWr.get
-      for (l <- 0 until cfg.numLayers) {
-        for (o <- 0 until cfg.fanOut(l); i <- 0 until cfg.fanIn(l)) {
-          wr.valid.poke(true.B)
-          wr.bits.layer.poke(l.U)
-          wr.bits.addr.poke((o * cfg.fanIn(l) + i).U)
-          wr.bits.data.poke(weights(l)(o)(i).S)
-          c.clock.step()
-        }
-      }
-      wr.valid.poke(false.B)
+      loadProtoWeights(c, weights)
 
       for ((pixels, exp) <- Seq((pixels1, exp1), (pixels2, exp2))) {
         for (b <- (0x01 +: pixels)) {
@@ -534,12 +524,12 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
 
     val tmpDir: Path = Files.createTempDirectory("snn_hex_test")
     try {
-      val hexFiles: Seq[Option[String]] = (0 until cfg.numLayers).map { l =>
+      val hexFiles: Seq[Seq[Option[String]]] = (0 until cfg.numLayers).map { l =>
         val p = tmpDir.resolve(s"snn_l${l + 1}_b0.hex")
         val lines = for (o <- 0 until cfg.fanOut(l); i <- 0 until cfg.fanIn(l))
           yield f"${weights(l)(o)(i) & 0xff}%02x"
         Files.write(p, (lines.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8))
-        Some(p.toAbsolutePath.toString.replace('\\', '/'))
+        Seq(Some(p.toAbsolutePath.toString.replace('\\', '/')))
       }
 
       test(new SnnCore(cfg, weightInitFiles = hexFiles, thresholds = thresholds, enableWeightWrite = false)) { c =>
@@ -1240,9 +1230,9 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
       assert(loaded.snnThresholds == Seq(90, 75))
       assert(loaded.snnThreshold(0) == 90 && loaded.snnThreshold(1) == 75)
 
-      // Top.resolveWeightFiles: 1) no files -> Seq(None, None)
+      // Top.resolveWeightFiles: 1) no files -> Seq(Seq(None), Seq(None))
       val emptyRes = Top.resolveWeightFiles("snn", loaded, tmpDir.toFile)
-      assert(emptyRes == Seq(None, None))
+      assert(emptyRes == Seq(Seq(None), Seq(None)))
 
       // 2) partial files -> throws IllegalArgumentException
       val f1 = tmpDir.resolve("snn_l1_b0.hex")
@@ -1255,9 +1245,9 @@ class SnnSpec extends AnyFlatSpec with ChiselScalatestTester {
       val f2 = tmpDir.resolve("snn_l2_b0.hex")
       Files.write(f2, "00\n".getBytes(StandardCharsets.UTF_8))
       val fullRes = Top.resolveWeightFiles("snn", loaded, tmpDir.toFile)
-      assert(fullRes.forall(_.isDefined))
-      assert(fullRes(0).get.endsWith("/snn_l1_b0.hex"))
-      assert(fullRes(1).get.endsWith("/snn_l2_b0.hex"))
+      assert(fullRes.flatten.forall(_.isDefined))
+      assert(fullRes(0)(0).get.endsWith("/snn_l1_b0.hex"))
+      assert(fullRes(1)(0).get.endsWith("/snn_l2_b0.hex"))
     } finally {
       deleteTempDir(tmpDir)
     }

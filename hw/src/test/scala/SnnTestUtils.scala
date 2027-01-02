@@ -49,14 +49,17 @@ class SnnLayerHarness(
     memWidth: Int,
     leakShift: Int,
     threshold: Int,
-    resetSubtract: Boolean
+    resetSubtract: Boolean,
+    numPe: Int = 1
 ) extends Module {
+  private val effPe = numPe min fanOut
+  private val maxBankWeightDepth = ((fanOut + effPe - 1) / effPe) * fanIn
   val io = IO(new Bundle {
     val start = Input(Bool())
     val firstStep = Input(Bool())
     val numInSpikes = Input(UInt(log2Up(fanIn + 1).W))
     val spikeWr = Flipped(Valid(new MemWrite(fanIn, UInt(log2Up(fanIn).W))))
-    val weightWr = Flipped(Valid(new MemWrite(fanOut * fanIn, SInt(weightBits.W))))
+    val weightWr = Flipped(Valid(new BankedMemWrite(effPe, maxBankWeightDepth, SInt(weightBits.W))))
     val busy = Output(Bool())
     val done = Output(Bool())
     val outSpike = Valid(UInt(log2Up(fanOut).W))
@@ -73,7 +76,8 @@ class SnnLayerHarness(
       memWidth = memWidth,
       leakShift = leakShift,
       threshold = threshold,
-      resetSubtract = resetSubtract
+      resetSubtract = resetSubtract,
+      numPe = numPe
     )
   )
 
@@ -97,10 +101,10 @@ class SnnLayerHarness(
 /** HostProtocol + SnnCore harness (no UART) for protocol-level integration tests (#15/#16/#17). */
 class SnnProtoHarness(
     val cfg: NetConfig,
-    weightInitFiles: Seq[Option[String]] = Seq.empty,
+    weightInitFiles: Seq[Seq[Option[String]]] = Seq.empty,
     thresholds: Seq[Int] = Seq.empty,
     enableWeightWrite: Boolean = true,
-    maxEvents: Int = 4096
+    maxEvents: Int = 8192
 ) extends Module {
   val io = IO(new Bundle {
     val rx = Flipped(Valid(UInt(8.W)))
@@ -257,7 +261,7 @@ object SnnTestUtils {
       events: Seq[Int],
       weights: Seq[Seq[Seq[Int]]],
       thresholds: Seq[Int],
-      maxEvents: Int = 4096
+      maxEvents: Int = 8192
   ): RefResult = {
     val buffered = events.iterator
       .map(w => ((w >>> 10) & 0x3f, w & 0x3ff))
@@ -283,10 +287,12 @@ object SnnTestUtils {
   def loadWeights(c: SnnCore, cfg: NetConfig, weights: Seq[Seq[Seq[Int]]]): Unit = {
     val wr = c.weightWr.get
     for (l <- 0 until cfg.numLayers) {
+      val effPe = cfg.effPe(l)
       for (o <- 0 until cfg.fanOut(l); i <- 0 until cfg.fanIn(l)) {
         wr.valid.poke(true.B)
         wr.bits.layer.poke(l.U)
-        wr.bits.addr.poke((o * cfg.fanIn(l) + i).U)
+        wr.bits.bank.poke((o % effPe).U)
+        wr.bits.addr.poke(((o / effPe) * cfg.fanIn(l) + i).U)
         wr.bits.data.poke(weights(l)(o)(i).S)
         c.clock.step()
       }
@@ -298,10 +304,12 @@ object SnnTestUtils {
     val wr = c.io.weightWr.get
     val cfg = c.cfg
     for (l <- 0 until cfg.numLayers) {
+      val effPe = cfg.effPe(l)
       for (o <- 0 until cfg.fanOut(l); i <- 0 until cfg.fanIn(l)) {
         wr.valid.poke(true.B)
         wr.bits.layer.poke(l.U)
-        wr.bits.addr.poke((o * cfg.fanIn(l) + i).U)
+        wr.bits.bank.poke((o % effPe).U)
+        wr.bits.addr.poke(((o / effPe) * cfg.fanIn(l) + i).U)
         wr.bits.data.poke(weights(l)(o)(i).S)
         c.clock.step()
       }
